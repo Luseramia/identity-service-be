@@ -178,8 +178,12 @@ export function createIdentityApp({
       if ((origin && !trustedOrigins.has(origin)) || (!origin && request.headers.get("sec-fetch-site") === "cross-site")) {
         throw new OAuthError("access_denied", "Request origin is not trusted", 403);
       }
-      if (new URL(request.url).pathname.startsWith("/admin/") && !request.headers.get("content-type")?.startsWith("application/json")) {
-        throw new OAuthError("invalid_request", "Administrative changes require JSON", 415);
+      const pathname = new URL(request.url).pathname;
+      if (
+        (pathname.startsWith("/admin/") || pathname === "/device/approve" || pathname === "/device/reject") &&
+        !request.headers.get("content-type")?.startsWith("application/json")
+      ) {
+        throw new OAuthError("invalid_request", "This action requires JSON", 415);
       }
     })
     .onAfterHandle(({ set }) => {
@@ -187,7 +191,7 @@ export function createIdentityApp({
       set.headers["referrer-policy"] = "no-referrer";
       set.headers["permissions-policy"] = "camera=(), microphone=(), geolocation=()";
     })
-    .onError(({ error, set }) => {
+    .onError(({ error, request, set }) => {
       set.headers["cache-control"] = "no-store";
       if (error instanceof ApprovalConflictError) {
         set.status = 409;
@@ -196,7 +200,7 @@ export function createIdentityApp({
       if (error instanceof OAuthError) {
         metrics.oauthError(error.error);
         set.status = error.status;
-        if (error.error === "invalid_client") {
+        if (error.error === "invalid_client" && request.method === "POST") {
           set.headers["www-authenticate"] = 'Basic realm="oauth-token"';
         }
         return { error: error.error, error_description: error.description };
@@ -397,7 +401,8 @@ export function createIdentityApp({
       const session = await sessions.resolve(
         sessionCookie(request.headers.get("cookie"), cookieName),
       );
-      if (!session) {
+      const forceLogin = query.prompt === "login";
+      if (!session || forceLogin) {
         if (config.portalUrl && !prefersJson) {
           const validated = await oauth.validateAuthorizeRequest(authorizeInput);
           const portalRedirect = buildPortalRedirect(validated);
@@ -440,6 +445,57 @@ export function createIdentityApp({
         }
         throw error;
       }
+    })
+    .get("/oauth/logout", async ({ query, request, set }) => {
+      const fetchDest = request.headers.get("sec-fetch-dest");
+      const fetchMode = request.headers.get("sec-fetch-mode");
+      if ((fetchDest && fetchDest !== "document") || (fetchMode && fetchMode !== "navigate")) {
+        throw new OAuthError("access_denied", "Logout requires a top-level navigation", 403);
+      }
+      const clientId = typeof query.client_id === "string" ? query.client_id : undefined;
+      const postLogoutUri = typeof query.post_logout_redirect_uri === "string"
+        ? query.post_logout_redirect_uri
+        : undefined;
+      let redirectTarget: string | undefined;
+      if (postLogoutUri) {
+        if (!clientId) {
+          throw new OAuthError("invalid_request", "client_id is required with post_logout_redirect_uri");
+        }
+        const client = await repository.findClient(clientId);
+        if (!client || client.status !== "ACTIVE") {
+          throw new OAuthError("invalid_client", "Client authentication failed", 401);
+        }
+        let targetUrl: URL;
+        try {
+          targetUrl = new URL(postLogoutUri);
+        } catch {
+          throw new OAuthError("invalid_request", "Invalid post_logout_redirect_uri");
+        }
+        const allowedOrigins = new Set(client.redirectUris.map((uri) => new URL(uri).origin));
+        if (!["https:", "http:"].includes(targetUrl.protocol) || !allowedOrigins.has(targetUrl.origin)) {
+          throw new OAuthError("invalid_request", "post_logout_redirect_uri origin is not registered");
+        }
+        redirectTarget = targetUrl.toString();
+      }
+
+      await sessions.logout(
+        sessionCookie(request.headers.get("cookie"), cookieName),
+      );
+      set.headers["set-cookie"] = [
+        `${cookieName}=`,
+        "Path=/",
+        "HttpOnly",
+        "SameSite=Lax",
+        "Max-Age=0",
+        ...(secureCookie ? ["Secure"] : []),
+      ].join("; ");
+      set.headers["cache-control"] = "no-store";
+      if (redirectTarget) {
+        set.status = 302;
+        set.headers.location = redirectTarget;
+        return;
+      }
+      return { success: true };
     })
     .post("/oauth/device_authorization", async ({ body, request, set }) => {
       set.headers["cache-control"] = "no-store";

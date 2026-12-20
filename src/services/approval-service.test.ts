@@ -191,4 +191,55 @@ describe("Administrator login approvals", () => {
     await expect(f.oauth.refresh({ clientId: f.client.id }, { refreshToken: result.refresh_token })).rejects.toMatchObject({ error: "invalid_client" });
     expect(await f.oauth.refresh({ clientId: f.client.id, clientSecret: "test-client-secret" }, { refreshToken: result.refresh_token })).toHaveProperty("access_token");
   });
+
+  it("auto-approves a known active device when requested scopes are already granted, but queues extra scopes or revoked grants", async () => {
+    const f = fixture();
+    const { result: first } = await f.approved();
+
+    // Known device requesting already-granted scopes without supplying a display name succeeds immediately.
+    const repeat = await f.service.start({
+      displayName: "",
+      credentialId: "alice-device",
+      publicKey: f.publicKey,
+      clientId: f.client.id,
+      resource: audience,
+      scopes: "openid finance:read",
+    });
+    expect(await f.service.prove(repeat.requestId, f.signature(repeat.message))).toEqual({ status: "approved" });
+    const redeemed = await f.service.poll(repeat.requestId, f.signature(repeat.pollMessage));
+    expect(redeemed).toMatchObject({ status: "approved", user_id: first.user_id, scope: "openid finance:read" });
+
+    // Requesting an additional scope not yet in the grant still requires administrator approval.
+    const escalated = await f.service.start({
+      displayName: "",
+      credentialId: "alice-device",
+      publicKey: f.publicKey,
+      clientId: f.client.id,
+      resource: audience,
+      scopes: "openid finance:read finance:write",
+    });
+    expect(await f.service.prove(escalated.requestId, f.signature(escalated.message))).toEqual({ status: "pending" });
+
+    // After grant revocation, even previously granted scopes require administrator approval again.
+    await f.repository.revokeAccessGrant(first.user_id, f.client.id, audience, adminId);
+    const afterRevoke = await f.service.start({
+      displayName: "",
+      credentialId: "alice-device",
+      publicKey: f.publicKey,
+      clientId: f.client.id,
+      resource: audience,
+      scopes: "openid finance:read",
+    });
+    expect(await f.service.prove(afterRevoke.requestId, f.signature(afterRevoke.message))).toEqual({ status: "pending" });
+
+    // Unknown device still requires a display name.
+    await expect(f.service.start({
+      displayName: "",
+      credentialId: "brand-new-device",
+      publicKey: f.publicKey,
+      clientId: f.client.id,
+      resource: audience,
+      scopes: "openid",
+    })).rejects.toMatchObject({ error: "invalid_request" });
+  });
 });

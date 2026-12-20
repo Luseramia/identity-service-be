@@ -17,6 +17,7 @@ metadata:
 data:
   SSO_ISSUER: "https://identity.tarchunk.win"
   SSO_PORTAL_URL: "https://identity.tarchunk.win"
+  SSO_REFRESH_TOKEN_TTL_SECONDS: "604800"
   CORS_ALLOWED_ORIGINS: "https://identity.tarchunk.win,https://sso.tarchunk.win,https://x.tarchunk.win"
   TRUST_PROXY_HEADERS: "true"
 ---
@@ -70,3 +71,27 @@ spec:
   selector: { app: identity }
   ports:
     - { name: http, port: 3001, targetPort: http }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: identity-ingress-policy
+  namespace: bun-sso
+spec:
+  podSelector:
+    matchLabels: { app: identity }
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: { app: business-api }
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: infra }
+          podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values: ["identity-portal", "sso-fe", "x-webapp"]
+      ports:
+        - protocol: TCP
+          port: 3001

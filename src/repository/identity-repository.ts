@@ -107,7 +107,7 @@ export interface IdentityRepository {
   revokeAccessGrant(userId: string, clientId: string, resource: string, actorId: string): Promise<void>;
   createLoginApproval(approval: LoginApproval): Promise<void>;
   findLoginApproval(id: string): Promise<LoginApproval | null>;
-  proveLoginApproval(id: string, now: Date): Promise<boolean>;
+  proveLoginApproval(id: string, now: Date): Promise<"pending" | "approved" | false>;
   listPendingApprovals(now: Date): Promise<LoginApproval[]>;
   decideLoginApproval(input: {
     id: string; actorId: string; decision: "approved" | "rejected";

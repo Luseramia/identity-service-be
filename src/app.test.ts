@@ -216,5 +216,68 @@ describe("OAuth authorize portal redirect", () => {
     expect(browserResponse.status).toBe(302);
     expect(new URL(browserResponse.headers.get("location")!).origin).toBe("https://portal.example.test");
   });
+
+  it("supports prompt=login and revokes SSO browser session on /oauth/logout with origin validation", async () => {
+    const { repository, portalApp } = createPortalApp();
+    repository.users.set("user-1", { id: "user-1", displayName: "Alice", status: "ACTIVE" });
+    await repository.createBrowserSession({
+      tokenHash: hashToken("active-sso-session"),
+      userId: "user-1",
+      authenticationMethod: "admin_approved_device",
+      authenticatedAt: new Date(),
+      expiresAt: new Date(Date.now() + 3_600_000),
+    });
+
+    const authUrl = new URL("https://auth.example.test/oauth/authorize");
+    authUrl.searchParams.set("response_type", "code");
+    authUrl.searchParams.set("client_id", "x-webapp");
+    authUrl.searchParams.set("redirect_uri", "https://x.example.test/oauth/callback");
+    authUrl.searchParams.set("scope", "openid");
+    authUrl.searchParams.set("resource", "urn:bun-sso:business-api");
+    authUrl.searchParams.set("code_challenge", challenge);
+    authUrl.searchParams.set("code_challenge_method", "S256");
+    authUrl.searchParams.set("prompt", "login");
+
+    const promptResponse = await portalApp.handle(new Request(authUrl, {
+      headers: { accept: "text/html", cookie: "__Host-sso_session=active-sso-session" },
+    }));
+    expect(promptResponse.status).toBe(302);
+    expect(new URL(promptResponse.headers.get("location")!).origin).toBe("https://portal.example.test");
+
+    const badLogout = await portalApp.handle(new Request(
+      "https://auth.example.test/oauth/logout?client_id=x-webapp&post_logout_redirect_uri=https%3A%2F%2Fevil.example.test%2Flogin",
+      { headers: { cookie: "__Host-sso_session=active-sso-session" } },
+    ));
+    expect(badLogout.status).toBe(400);
+
+    const imgCsrfLogout = await portalApp.handle(new Request(
+      "https://auth.example.test/oauth/logout?client_id=x-webapp&post_logout_redirect_uri=https%3A%2F%2Fx.example.test%2Flogin",
+      { headers: { cookie: "__Host-sso_session=active-sso-session", "sec-fetch-dest": "image", "sec-fetch-mode": "no-cors" } },
+    ));
+    expect(imgCsrfLogout.status).toBe(403);
+
+    const formDeviceApprove = await portalApp.handle(new Request(
+      "https://auth.example.test/device/approve",
+      {
+        method: "POST",
+        headers: {
+          cookie: "__Host-sso_session=active-sso-session",
+          origin: "https://auth.example.test",
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        body: "user_code=ABCD-1234",
+      },
+    ));
+    expect(formDeviceApprove.status).toBe(415);
+
+    const logoutResponse = await portalApp.handle(new Request(
+      "https://auth.example.test/oauth/logout?client_id=x-webapp&post_logout_redirect_uri=https%3A%2F%2Fx.example.test%2Flogin",
+      { headers: { cookie: "__Host-sso_session=active-sso-session" } },
+    ));
+    expect(logoutResponse.status).toBe(302);
+    expect(logoutResponse.headers.get("location")).toBe("https://x.example.test/login");
+    expect(logoutResponse.headers.get("set-cookie")).toContain("Max-Age=0");
+    expect(await repository.findBrowserSession(hashToken("active-sso-session"), new Date())).toBeNull();
+  });
 });
 

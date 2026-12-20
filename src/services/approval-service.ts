@@ -15,7 +15,7 @@ export class ApprovalService {
 
   async start(input: { displayName: string; credentialId: string; publicKey: string; clientId: string; clientSecret?: string; scopes: string; resource: string }) {
     const name = input.displayName.trim();
-    if (!name || name.length > 160 || !/^[a-zA-Z0-9_-]{1,200}$/.test(input.credentialId) || input.publicKey.length > 2048) {
+    if (name.length > 160 || !/^[a-zA-Z0-9_-]{1,200}$/.test(input.credentialId) || input.publicKey.length > 2048) {
       throw new OAuthError("invalid_request", "A name and valid device credential are required");
     }
     try {
@@ -29,11 +29,15 @@ export class ApprovalService {
       throw new OAuthError("access_denied", "This device credential cannot be used", 403);
     }
     const user = credential ? await this.repository.findUser(credential.userId) : null;
+    const displayName = user?.displayName ?? name;
+    if (!displayName) {
+      throw new OAuthError("invalid_request", "A name and valid device credential are required");
+    }
     const id = crypto.randomUUID();
     const message = deviceApprovalMessage({ purpose: "login_approval", transactionId: id, challenge: randomOpaqueToken() });
     const now = this.now();
     await this.repository.createLoginApproval({
-      id, message, displayName: user?.displayName ?? name, credentialId: input.credentialId,
+      id, message, displayName, credentialId: input.credentialId,
       publicKey: input.publicKey, algorithm: "ES256", clientId: client.id, resource,
       requestedScopes: scopes, approvedScopes: [], userId: user?.id ?? null, status: "proof_required",
       createdAt: new Date(now * 1000), expiresAt: new Date((now + this.options.ttlSeconds) * 1000),
@@ -52,10 +56,11 @@ export class ApprovalService {
 
   async prove(id: string, signature: string) {
     await this.signedRequest(id, signature);
-    if (!await this.repository.proveLoginApproval(id, new Date(this.now() * 1000))) {
+    const status = await this.repository.proveLoginApproval(id, new Date(this.now() * 1000));
+    if (!status) {
       throw new OAuthError("invalid_request", "Request has expired or already been verified", 409);
     }
-    return { status: "pending" };
+    return { status };
   }
 
   async poll(id: string, signature: string) {

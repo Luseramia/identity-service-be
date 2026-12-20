@@ -81,14 +81,43 @@ export class MemoryIdentityRepository implements IdentityRepository {
   }
   async createLoginApproval(approval: LoginApproval) { this.approvals.set(approval.id, structuredClone(approval)); }
   async findLoginApproval(id: string) { return this.approvals.get(id) ?? null; }
-  async proveLoginApproval(id: string, now: Date) {
+  async proveLoginApproval(id: string, now: Date): Promise<"pending" | "approved" | false> {
     const record = this.approvals.get(id);
     if (!record || record.status !== "proof_required" || record.expiresAt <= now) return false;
+    if (record.userId) {
+      const user = this.users.get(record.userId);
+      const client = this.clients.get(record.clientId);
+      const credential = this.credentials.get(record.credentialId);
+      const grant = this.grants.get(this.grantKey(record.userId, record.clientId, record.resource));
+      if (
+        user?.status === "ACTIVE" &&
+        client?.status === "ACTIVE" &&
+        credential?.status === "ACTIVE" &&
+        credential.userId === record.userId &&
+        credential.publicKey === record.publicKey &&
+        grant &&
+        client.allowedResources.includes(record.resource) &&
+        record.requestedScopes.every((s) => grant.scopes.includes(s) && client.allowedScopes.includes(s))
+      ) {
+        record.status = "approved";
+        record.approvedScopes = [...record.requestedScopes];
+        this.auditEvents.push({
+          actorId: record.userId,
+          clientId: record.clientId,
+          action: "login.auto_approved",
+          metadata: { requestId: record.id, credentialId: record.credentialId, scopes: record.requestedScopes },
+        });
+        return "approved";
+      }
+    }
     record.status = "pending";
-    return true;
+    return "pending";
   }
   async listPendingApprovals(now: Date) {
-    return [...this.approvals.values()].filter((r) => r.status === "pending" && r.expiresAt > now);
+    return [...this.approvals.values()]
+      .filter((r) => r.status === "pending" && r.expiresAt > now)
+      .sort((a, b) => Number(Boolean(b.userId)) - Number(Boolean(a.userId)) || b.createdAt.getTime() - a.createdAt.getTime())
+      .slice(0, 200);
   }
   async decideLoginApproval(input: {
     id: string; actorId: string; decision: "approved" | "rejected";

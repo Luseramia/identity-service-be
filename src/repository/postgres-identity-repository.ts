@@ -85,14 +85,41 @@ export class PostgresIdentityRepository implements IdentityRepository {
     const rows = await this.sql`SELECT * FROM identity_login_approvals WHERE id = ${id}`;
     return rows[0] ? approvalRow(rows[0]) : null;
   }
-  async proveLoginApproval(id: string, now: Date) {
-    const rows = await this.sql`UPDATE identity_login_approvals SET status = 'pending'
-      WHERE id = ${id} AND status = 'proof_required' AND expires_at > ${now} RETURNING id`;
-    return rows.length === 1;
+  async proveLoginApproval(id: string, now: Date): Promise<"pending" | "approved" | false> {
+    return this.sql.begin(async (tx) => {
+      const rows = await tx`SELECT * FROM identity_login_approvals WHERE id = ${id} FOR UPDATE`;
+      const r = rows[0] ? approvalRow(rows[0]) : null;
+      if (!r || r.status !== "proof_required" || r.expiresAt <= now) return false;
+      if (r.userId) {
+        await tx`SELECT pg_advisory_xact_lock(hashtextextended(${r.userId}, 1))`;
+        const valid = await tx`SELECT 1 FROM identity_access_grants g
+          JOIN identity_users u ON u.id = g.user_id
+          JOIN oauth_clients c ON c.id = g.client_id
+          JOIN identity_credentials cr ON cr.user_id = u.id AND cr.credential_id = ${r.credentialId}
+          WHERE g.user_id = ${r.userId} AND g.client_id = ${r.clientId} AND g.resource = ${r.resource}
+            AND cr.public_key = ${r.publicKey}
+            AND g.scopes @> string_to_array(${r.requestedScopes.join("\n")}, E'\n')
+            AND c.allowed_scopes @> string_to_array(${r.requestedScopes.join("\n")}, E'\n')
+            AND ${r.resource} = ANY(c.allowed_resources)
+            AND u.status = 'ACTIVE' AND c.status = 'ACTIVE' AND cr.status = 'ACTIVE'
+          FOR SHARE OF g, u, c, cr`;
+        if (valid.length === 1) {
+          await tx`UPDATE identity_login_approvals
+            SET status = 'approved', approved_scopes = requested_scopes, decided_at = ${now}
+            WHERE id = ${r.id}`;
+          await tx`INSERT INTO identity_audit_events (actor_id, client_id, action, metadata)
+            VALUES (${r.userId}, ${r.clientId}, 'login.auto_approved', ${{ requestId: r.id, credentialId: r.credentialId, scopes: r.requestedScopes }})`;
+          return "approved";
+        }
+      }
+      await tx`UPDATE identity_login_approvals SET status = 'pending' WHERE id = ${r.id}`;
+      return "pending";
+    });
   }
   async listPendingApprovals(now: Date) {
     const rows = await this.sql`SELECT * FROM identity_login_approvals
-      WHERE status = 'pending' AND expires_at > ${now} ORDER BY created_at LIMIT 200`;
+      WHERE status = 'pending' AND expires_at > ${now}
+      ORDER BY (user_id IS NOT NULL) DESC, created_at DESC LIMIT 200`;
     return rows.map(approvalRow);
   }
   async decideLoginApproval(input: {

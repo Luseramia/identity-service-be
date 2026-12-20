@@ -50,20 +50,17 @@ export class OAuthService {
     this.now = options.now ?? (() => Math.floor(Date.now() / 1000));
   }
 
-  async authorize(
-    input: {
-      responseType?: string;
-      clientId?: string;
-      redirectUri?: string;
-      scopes?: string;
-      resource?: string;
-      codeChallenge?: string;
-      codeChallengeMethod?: string;
-      state?: string;
-      nonce?: string;
-    },
-    session: BrowserSession,
-  ) {
+  async validateAuthorizeRequest(input: {
+    responseType?: string;
+    clientId?: string;
+    redirectUri?: string;
+    scopes?: string;
+    resource?: string;
+    codeChallenge?: string;
+    codeChallengeMethod?: string;
+    state?: string;
+    nonce?: string;
+  }) {
     if (input.responseType !== "code") {
       throw new OAuthError("unsupported_response_type", "Only response_type=code is supported");
     }
@@ -83,6 +80,31 @@ export class OAuthService {
       input.scopes,
       input.resource,
     );
+    return {
+      client,
+      redirectUri: input.redirectUri,
+      codeChallenge: input.codeChallenge,
+      scopes,
+      resource,
+    };
+  }
+
+  async authorize(
+    input: {
+      responseType?: string;
+      clientId?: string;
+      redirectUri?: string;
+      scopes?: string;
+      resource?: string;
+      codeChallenge?: string;
+      codeChallengeMethod?: string;
+      state?: string;
+      nonce?: string;
+    },
+    session: BrowserSession,
+  ) {
+    const { client, redirectUri, codeChallenge, scopes, resource } =
+      await this.validateAuthorizeRequest(input);
     await this.requireUserGrant(session.user.id, client, scopes, resource, session.approvalId);
 
     const code = randomOpaqueToken();
@@ -90,12 +112,12 @@ export class OAuthService {
       hashToken(code),
       {
         clientId: client.id,
-        redirectUri: input.redirectUri,
+        redirectUri,
         userId: session.user.id,
         approvalId: session.approvalId,
         scopes,
         resource,
-        codeChallenge: input.codeChallenge,
+        codeChallenge,
         nonce: input.nonce,
         authenticationMethod: session.authenticationMethod,
         authenticationTime: Math.floor(session.authenticatedAt.getTime() / 1000),
@@ -110,7 +132,7 @@ export class OAuthService {
       metadata: { scopes, resource },
     });
 
-    const redirect = new URL(input.redirectUri);
+    const redirect = new URL(redirectUri);
     redirect.searchParams.set("code", code);
     if (input.state) redirect.searchParams.set("state", input.state);
     return redirect.toString();

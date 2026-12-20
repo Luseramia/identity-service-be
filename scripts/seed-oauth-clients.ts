@@ -7,7 +7,7 @@ const clients = [
   {
     id: process.env.WEBAPP_OAUTH_CLIENT_ID ?? "x-webapp",
     name: "X Webapp",
-    redirects: list("WEBAPP_OAUTH_REDIRECT_URIS", "http://localhost:5173/oauth/callback"),
+    redirects: list("WEBAPP_OAUTH_REDIRECT_URIS", "http://localhost:5174/oauth/callback,http://localhost:5173/oauth/callback"),
     scopes: ["openid", "profile", "finance:read", "finance:write", "documents:read", "documents:write", "market:read", "market:write"],
     resources: [process.env.BUSINESS_API_AUDIENCE ?? "urn:bun-sso:business-api"],
   },

@@ -133,7 +133,11 @@ export function createIdentityApp({
     ttlSeconds: config.loginApprovalTtlSeconds ?? 600, sessionTtlSeconds: config.browserSessionTtlSeconds,
   });
   const resolveSession = (request: Request) => sessions.resolve(sessionCookie(request.headers.get("cookie"), cookieName));
-  const trustedOrigins = new Set([new URL(config.issuer).origin, ...(config.corsAllowedOrigins ?? [])]);
+  const trustedOrigins = new Set([
+    new URL(config.issuer).origin,
+    ...(config.portalUrl ? [new URL(config.portalUrl).origin] : []),
+    ...(config.corsAllowedOrigins ?? []),
+  ]);
 
   const metadata = {
     issuer: config.issuer,
@@ -362,10 +366,48 @@ export function createIdentityApp({
       return { success: true };
     })
     .get("/oauth/authorize", async ({ query, request, set }) => {
+      const authorizeInput = {
+        responseType: query.response_type,
+        clientId: query.client_id,
+        redirectUri: query.redirect_uri,
+        scopes: query.scope,
+        resource: query.resource,
+        codeChallenge: query.code_challenge,
+        codeChallengeMethod: query.code_challenge_method,
+        state: query.state,
+        nonce: query.nonce,
+      };
+      const accept = request.headers.get("accept") ?? "";
+      const prefersJson = accept.includes("application/json") && !accept.includes("text/html");
+      const buildPortalRedirect = (validated: Awaited<ReturnType<OAuthService["validateAuthorizeRequest"]>>) => {
+        if (!config.portalUrl || prefersJson) return null;
+        const target = new URL(config.portalUrl);
+        target.searchParams.set("response_type", "code");
+        target.searchParams.set("client_id", validated.client.id);
+        target.searchParams.set("redirect_uri", validated.redirectUri);
+        target.searchParams.set("scope", validated.scopes.join(" "));
+        target.searchParams.set("resource", validated.resource);
+        target.searchParams.set("code_challenge", validated.codeChallenge);
+        target.searchParams.set("code_challenge_method", "S256");
+        if (authorizeInput.state) target.searchParams.set("state", authorizeInput.state);
+        if (authorizeInput.nonce) target.searchParams.set("nonce", authorizeInput.nonce);
+        return target.toString();
+      };
+
       const session = await sessions.resolve(
         sessionCookie(request.headers.get("cookie"), cookieName),
       );
       if (!session) {
+        if (config.portalUrl && !prefersJson) {
+          const validated = await oauth.validateAuthorizeRequest(authorizeInput);
+          const portalRedirect = buildPortalRedirect(validated);
+          if (portalRedirect) {
+            set.status = 302;
+            set.headers.location = portalRedirect;
+            set.headers["cache-control"] = "no-store";
+            return;
+          }
+        }
         set.status = 401;
         set.headers["cache-control"] = "no-store";
         return {
@@ -374,24 +416,30 @@ export function createIdentityApp({
           login_session_endpoint: `${config.issuer}/auth/sessions`,
         };
       }
-      const redirect = await oauth.authorize(
-        {
-          responseType: query.response_type,
-          clientId: query.client_id,
-          redirectUri: query.redirect_uri,
-          scopes: query.scope,
-          resource: query.resource,
-          codeChallenge: query.code_challenge,
-          codeChallengeMethod: query.code_challenge_method,
-          state: query.state,
-          nonce: query.nonce,
-        },
-        session,
-      );
-      set.status = 302;
-      set.headers.location = redirect;
-      set.headers["cache-control"] = "no-store";
-      return;
+      try {
+        const redirect = await oauth.authorize(authorizeInput, session);
+        set.status = 302;
+        set.headers.location = redirect;
+        set.headers["cache-control"] = "no-store";
+        return;
+      } catch (error) {
+        if (
+          config.portalUrl &&
+          !prefersJson &&
+          error instanceof OAuthError &&
+          (error.error === "approval_required" || error.error === "access_denied")
+        ) {
+          const validated = await oauth.validateAuthorizeRequest(authorizeInput);
+          const portalRedirect = buildPortalRedirect(validated);
+          if (portalRedirect) {
+            set.status = 302;
+            set.headers.location = portalRedirect;
+            set.headers["cache-control"] = "no-store";
+            return;
+          }
+        }
+        throw error;
+      }
     })
     .post("/oauth/device_authorization", async ({ body, request, set }) => {
       set.headers["cache-control"] = "no-store";

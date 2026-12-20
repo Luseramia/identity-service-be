@@ -49,7 +49,7 @@ export async function readVaultToken() {
 export const httpConfig = () => ({
   corsAllowedOrigins: (
     process.env.CORS_ALLOWED_ORIGINS ??
-    "http://localhost:3000,http://localhost:5173"
+    "http://localhost:3000,http://localhost:5173,http://localhost:5174"
   )
     .split(",")
     .map((origin) => origin.trim())

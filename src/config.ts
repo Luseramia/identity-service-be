@@ -2,6 +2,7 @@ import { httpConfig, vaultConfig } from "./runtime-config";
 
 export interface IdentityConfig {
   issuer: string;
+  portalUrl?: string;
   port: number;
   accessTokenTtlSeconds: number;
   idTokenTtlSeconds: number;
@@ -45,8 +46,13 @@ export function loadIdentityConfig(): IdentityConfig {
   );
   new URL(issuer);
 
+  const rawPortalUrl = process.env.SSO_PORTAL_URL?.trim();
+  const portalUrl = rawPortalUrl ? rawPortalUrl.replace(/\/$/, "") : undefined;
+  if (portalUrl) new URL(portalUrl);
+
   return {
     issuer,
+    portalUrl,
     port: integer("IDENTITY_PORT", 3001),
     accessTokenTtlSeconds: integer("SSO_ACCESS_TOKEN_TTL_SECONDS", 600),
     idTokenTtlSeconds: integer("SSO_ID_TOKEN_TTL_SECONDS", 600),

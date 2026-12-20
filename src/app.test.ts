@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { createIdentityApp } from "./app";
 import type { JwtSigner } from "./jwt/signer";
 import { MemoryIdentityRepository } from "./repository/memory-identity-repository";
+import { hashToken, pkceChallenge } from "./security/crypto";
 import { MemoryIdentityTransientStore } from "./store/memory-transient-store";
 
 const signer: JwtSigner = {
@@ -95,6 +96,125 @@ describe("Identity service discovery", () => {
     expect(metrics.status).toBe(200);
     expect(metrics.headers.get("content-type")).toContain("text/plain");
     expect(await metrics.text()).toContain("identity_vault_sign_failures_total");
+  });
+});
+
+describe("OAuth authorize portal redirect", () => {
+  const challenge = pkceChallenge("a".repeat(43));
+
+  function createPortalApp() {
+    const repository = new MemoryIdentityRepository();
+    repository.clients.set("x-webapp", {
+      id: "x-webapp",
+      name: "X Webapp",
+      type: "public",
+      clientSecretHash: null,
+      redirectUris: ["https://x.example.test/oauth/callback"],
+      allowedResources: ["urn:bun-sso:business-api"],
+      allowedScopes: ["openid", "profile", "finance:read"],
+      status: "ACTIVE",
+    });
+    const portalApp = createIdentityApp({
+      signer,
+      repository,
+      store: new MemoryIdentityTransientStore(),
+      config: {
+        issuer: "https://auth.example.test",
+        portalUrl: "https://portal.example.test",
+        port: 3001,
+        accessTokenTtlSeconds: 600,
+        idTokenTtlSeconds: 600,
+        authorizationCodeTtlSeconds: 90,
+        deviceCodeTtlSeconds: 600,
+        refreshTokenTtlSeconds: 2_592_000,
+        browserSessionTtlSeconds: 28_800,
+        authenticationChallengeTtlSeconds: 300,
+        vault: {
+          address: "https://vault.example.test",
+          transitMount: "sso-jwt",
+          transitKey: "access-token",
+          keyMetadataCacheSeconds: 30,
+        },
+      },
+    });
+    return { repository, portalApp };
+  }
+
+  it("redirects unauthenticated browser requests to the configured portal with validated OAuth params", async () => {
+    const { portalApp } = createPortalApp();
+    const url = new URL("https://auth.example.test/oauth/authorize");
+    url.searchParams.set("response_type", "code");
+    url.searchParams.set("client_id", "x-webapp");
+    url.searchParams.set("redirect_uri", "https://x.example.test/oauth/callback");
+    url.searchParams.set("scope", "openid profile finance:read");
+    url.searchParams.set("resource", "urn:bun-sso:business-api");
+    url.searchParams.set("state", "state-123");
+    url.searchParams.set("nonce", "nonce-456");
+    url.searchParams.set("code_challenge", challenge);
+    url.searchParams.set("code_challenge_method", "S256");
+
+    const response = await portalApp.handle(new Request(url, {
+      headers: { accept: "text/html" },
+    }));
+    expect(response.status).toBe(302);
+    const location = new URL(response.headers.get("location")!);
+    expect(location.origin).toBe("https://portal.example.test");
+    expect(location.searchParams.get("client_id")).toBe("x-webapp");
+    expect(location.searchParams.get("redirect_uri")).toBe("https://x.example.test/oauth/callback");
+    expect(location.searchParams.get("state")).toBe("state-123");
+    expect(location.searchParams.get("code_challenge")).toBe(challenge);
+  });
+
+  it("rejects unregistered redirect_uri before redirecting to the portal", async () => {
+    const { portalApp } = createPortalApp();
+    const url = new URL("https://auth.example.test/oauth/authorize");
+    url.searchParams.set("response_type", "code");
+    url.searchParams.set("client_id", "x-webapp");
+    url.searchParams.set("redirect_uri", "https://evil.example.test/oauth/callback");
+    url.searchParams.set("scope", "openid");
+    url.searchParams.set("resource", "urn:bun-sso:business-api");
+    url.searchParams.set("code_challenge", challenge);
+    url.searchParams.set("code_challenge_method", "S256");
+
+    const response = await portalApp.handle(new Request(url, {
+      headers: { accept: "text/html" },
+    }));
+    expect(response.status).toBe(400);
+  });
+
+  it("redirects authenticated sessions without approval to the portal, while keeping JSON 401 for JSON clients", async () => {
+    const { repository, portalApp } = createPortalApp();
+    repository.users.set("user-1", { id: "user-1", displayName: "Alice", status: "ACTIVE" });
+    await repository.createBrowserSession({
+      tokenHash: hashToken("session-no-approval"),
+      userId: "user-1",
+      authenticationMethod: "device_signature",
+      authenticatedAt: new Date(),
+      expiresAt: new Date(Date.now() + 3_600_000),
+    });
+
+    const url = new URL("https://auth.example.test/oauth/authorize");
+    url.searchParams.set("response_type", "code");
+    url.searchParams.set("client_id", "x-webapp");
+    url.searchParams.set("redirect_uri", "https://x.example.test/oauth/callback");
+    url.searchParams.set("scope", "openid finance:read");
+    url.searchParams.set("resource", "urn:bun-sso:business-api");
+    url.searchParams.set("code_challenge", challenge);
+    url.searchParams.set("code_challenge_method", "S256");
+
+    const jsonResponse = await portalApp.handle(new Request(url, {
+      headers: { accept: "application/json" },
+    }));
+    expect(jsonResponse.status).toBe(401);
+
+    const browserResponse = await portalApp.handle(new Request(url, {
+      headers: {
+        accept: "text/html",
+        cookie: "__Host-sso_session=session-no-approval",
+      },
+    }));
+    expect(browserResponse.status).toBe(302);
+    expect(new URL(browserResponse.headers.get("location")!).origin).toBe("https://portal.example.test");
   });
 });
 
